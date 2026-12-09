@@ -15,7 +15,8 @@ cat >"$work/bin/record" <<SH
 SH
 # What a started program finds in its environment, apart from the launch log.
 cat >>"$work/bin/record" <<SH
-printf '%s config=%s host=%s\n' "\$TB_APP" "\$XDG_CONFIG_HOME" "\${TREK_HOST_XDG_CONFIG_HOME-unset}" >>"$work/environment"
+printf '%s config=%s host=%s gsk=%s\n' "\$TB_APP" "\$XDG_CONFIG_HOME" "\${TREK_HOST_XDG_CONFIG_HOME-unset}" \
+    "\${GSK_RENDERER-unset}" >>"$work/environment"
 SH
 # The terminal records what it was asked to run, and where it was started.
 cat >"$work/bin/fake-term" <<SH
@@ -66,7 +67,8 @@ check "the terminal was asked to run the editor" has "$(log | tr -d '\n')" "app=
 check "a name with shell characters reaches the editor as one argument" has "$(log)" "arg=\[$work/files/; touch pwned\]"
 check "nothing in the name was executed" test ! -e "$work/files/pwned"
 check "the default application for text was not asked" test "$(log | grep -c app=text)" = 0
-check "the terminal got the settings folder from before the isolation" grep -qx "term config=$work/host-config host=unset" "$work/environment"
+# gsk: trek picks the GL renderer for itself only (main.rs, prefer_gl_renderer).
+check "the terminal got the settings folder from before the isolation, and no GSK_RENDERER" grep -qx "term config=$work/host-config host=unset gsk=unset" "$work/environment"
 
 echo "--- three files of two kinds make two launches"
 : >"$OUT/launch.log"
@@ -74,7 +76,7 @@ echo "--- three files of two kinds make two launches"
 only "*.[tp][xn][tg]"; act open; settle 1.2
 check "the editor got both text files in one terminal" has "$(log)" 'app=term argc=4'
 check "the image application got the picture" has "$(log)" 'app=image argc=1'
-check "so did the application" grep -qx "image config=$work/host-config host=unset" "$work/environment"
+check "so did the application" grep -qx "image config=$work/host-config host=unset gsk=unset" "$work/environment"
 
 echo "--- what counts as text"
 : >"$OUT/launch.log"
