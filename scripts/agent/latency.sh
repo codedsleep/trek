@@ -8,12 +8,16 @@
 #   scripts/agent/latency.sh                    trek, pcmanfm, pcmanfm-list
 #   scripts/agent/latency.sh trek               one of them
 #   LATENCY_ONLY=nav scripts/agent/latency.sh   only the scenarios of one group
-#                                               (start, mid, big or nav)
+#                                               (start, mid, big, nav or mem)
 #
 # pcmanfm is PCManFM as installed with its stock settings (icon view);
 # pcmanfm-list is the same in its detailed list view, the nearer relative of
 # trek's lines. Folders are only read. Rows land in
-# target/agent/latency/rows.tsv, the table is printed.
+# target/agent/latency/rows.tsv (frames) and memory.tsv (mem), the tables are
+# printed. mem opens each folder three times, waits until the application is
+# quiet, reads its PSS and RSS, then sums the CPU time of all its threads over
+# MEM_IDLE seconds (default 30) with nothing happening.
+# docs/benchmarks.md has the results and how to read them.
 #
 # What the figures are not: cage has no fractional-scale protocol, so GTK 4
 # draws 5120x2880 here where the owner's compositor asks it for 3840x2160
@@ -36,7 +40,7 @@ fi
 rm -rf "$out"
 
 LATENCY_APPS=$apps LATENCY_ONLY=${LATENCY_ONLY:-} "$root/scripts/agent-run.sh" --release \
-    --size 3840x2160 --scale 1.5 --app "sleep 3000" --out "$out" --timeout 2700 <<'DRIVER'
+    --size 3840x2160 --scale 1.5 --app "sleep 3000" --out "$out" --timeout 3600 <<'DRIVER'
 bin="$root/target/release/trek"
 fixture="$HOME/.cache/trek-fixture"
 tree="$HOME/.cache/trek-agent/latency/nav"
@@ -109,6 +113,10 @@ keys() {
     mark
 }
 wanted() { [[ -z $LATENCY_ONLY || $LATENCY_ONLY == "$1" ]]; }
+kb() { awk -v k="$2:" '$1 == k {print $2}' "/proc/$1/smaps_rollup"; }
+# CPU time of the whole process in clock ticks, threads that have exited
+# included (a per-thread sum loses them: GIO's pool threads exit when idle).
+oncpu() { awk '{print $14 + $15}' "/proc/$1/stat"; }
 
 for app in $LATENCY_APPS; do
     case $app in
@@ -158,6 +166,21 @@ for app in $LATENCY_APPS; do
         quit
     fi
 
+    if wanted mem; then
+        for folder in "small $fixture/names" "mid /usr/bin" "big $fixture/big"; do
+            for _ in 1 2 3; do
+                launch - "${folder#* }"
+                before=$(oncpu "$pid")
+                sleep "${MEM_IDLE:-30}"
+                after=$(oncpu "$pid")
+                printf '%s\t%s\t%s\t%s\t%s\n' "$app" "${folder%% *}" "$(kb "$pid" Pss)" "$(kb "$pid" Rss)" \
+                    "$(awk -v d=$((after - before)) -v hz="$(getconf CLK_TCK)" -v s="${MEM_IDLE:-30}" 'BEGIN {printf "%.4f", d / hz / s * 100}')" \
+                    >>"$OUT/memory.tsv"
+                quit
+            done
+        done
+    fi
+
     if wanted nav; then
         launch - "$tree"
         keys "${skip}nav.enter-small nav.leave-small" 10 500 "${first[@]}" "$enter" "$parent"
@@ -177,8 +200,24 @@ rm -rf "$runtime"
 for log in "$OUT"/*.wl; do
     app=$(basename "$log")
     awk -f "$root/scripts/agent/latency.awk" "$log" | sed "s/^/${app%%.*}\t/"
-done | grep -v -P '^[^\t]+\t-\t' >"$OUT/rows.tsv"
+done | awk -F'\t' '$2 != "-"' >"$OUT/rows.tsv"
 DRIVER
+
+# Memory: medians over the launches, CPU as a percentage of one core.
+if [[ -s $out/memory.tsv ]]; then
+    sort -t$'\t' -k2,2 -k1,1 "$out/memory.tsv" | awk -F'\t' '
+    function med(list, n) { asort(list); return n % 2 ? list[(n + 1) / 2] : (list[n / 2] + list[n / 2 + 1]) / 2 }
+    { key = $2 "\t" $1; if (!(key in n)) order[++k] = key; i = ++n[key]; pss[key][i] = $3; rss[key][i] = $4; cpu[key][i] = $5 }
+    END {
+        printf "%-8s %-13s %3s %10s %10s %9s\n", "folder", "application", "n", "PSS MB", "RSS MB", "idle CPU"
+        for (j = 1; j <= k; j++) {
+            split(order[j], f, "\t")
+            printf "%-8s %-13s %3d %10.1f %10.1f %8.3f%%\n", f[1], f[2], n[order[j]],
+                med(pss[order[j]], n[order[j]]) / 1024, med(rss[order[j]], n[order[j]]) / 1024, med(cpu[order[j]], n[order[j]])
+        }
+    }'
+    echo
+fi
 
 # Per scenario and application: median, 95th percentile and worst time to the
 # first frame, median and worst time to the last, and events that drew nothing.
