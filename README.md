@@ -146,6 +146,7 @@ GTK_THEME=Adwaita:light trek        # GTK's own light look for one run
 | `TREK_ALLOW_ROOTS` | [confine](#confining-changes) changes to the folders it lists |
 | `TREK_GTK_THEME`   | the GTK theme to take colours from, in place of the desktop's |
 | `TREK_TRACE=1`     | print timings, memory and stall probes to the terminal        |
+| `GSK_RENDERER`     | the renderer; trek picks `gl` when unset, GTK picks `vulkan`  |
 
 A crash is written to `~/.local/state/trek/crash.log`.
 

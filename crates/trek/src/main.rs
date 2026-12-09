@@ -39,6 +39,29 @@ fn main() -> gtk::glib::ExitCode {
             }
         }
     }
+    prefer_gl_renderer();
     logging::init();
     app::run(&args)
+}
+
+/// Draws with GTK's GL renderer unless `GSK_RENDERER` says otherwise.
+///
+/// GTK 4 picks Vulkan by default, and setting up a Vulkan device costs about
+/// 55 ms before the first frame (NVIDIA, measured with
+/// scripts/agent/latency.sh); GL draws the same frames. GTK still falls back
+/// on its own list when GL cannot be used. The empty `TREK_HOST_GSK_RENDERER`
+/// tells `trek_fs::terminal::host_environment` that the variable was unset,
+/// so programs trek starts keep their own default renderer.
+fn prefer_gl_renderer() {
+    const NAME: &str = "GSK_RENDERER";
+    if std::env::var_os(NAME).is_some() {
+        return;
+    }
+    let host = format!("{}{NAME}", trek_fs::terminal::HOST_PREFIX);
+    // SAFETY: called first thing in main, before GTK, GLib or anything else
+    // has started a thread that could read the environment.
+    unsafe {
+        std::env::set_var(NAME, "gl");
+        std::env::set_var(host, "");
+    }
 }
