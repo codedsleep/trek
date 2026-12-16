@@ -69,37 +69,54 @@ fn escape(text: &str, into: &mut String) {
     }
 }
 
-/// `text` from a file called `name` as Pango markup, coloured for a dark
-/// background or a light one; `None` when no grammar knows the file.
-///
-/// The theme's plain foreground is left out, so that unhighlighted text has
-/// the toolkit's own colour and stays readable whatever the background.
-pub fn markup(name: &str, text: &str, dark: bool) -> Option<String> {
-    let set = syntaxes();
-    let first_line = text.lines().next().unwrap_or_default();
-    let syntax = syntax_for(set, name, first_line)?;
-    let (dark_theme, light_theme) = themes();
-    let theme = if dark { dark_theme } else { light_theme };
-    let plain = theme.settings.foreground;
-    let mut lines = HighlightLines::new(syntax, theme);
-    let mut markup = String::with_capacity(text.len() * 3);
-    for line in LinesWithEndings::from(text) {
-        // A grammar that fails mid-file leaves the rest uncoloured.
-        let Ok(spans) = lines.highlight_line(line, set) else {
-            escape(line, &mut markup);
-            continue;
-        };
-        for (style, piece) in spans {
-            span(
-                &mut markup,
-                piece,
-                style.foreground,
-                plain,
-                style.font_style,
-            );
-        }
+/// Colours one file from its top, as much at a time as the caller asks for:
+/// highlighting a long file takes longer than a frame, and only its first
+/// screenful is needed at once.
+pub struct Highlighter {
+    lines: HighlightLines<'static>,
+    plain: Option<Color>,
+}
+
+impl Highlighter {
+    /// For a file called `name` that starts with `first_line`, on a dark
+    /// background or a light one; `None` when no grammar knows the file.
+    pub fn new(name: &str, first_line: &str, dark: bool) -> Option<Self> {
+        let syntax = syntax_for(syntaxes(), name, first_line)?;
+        let (dark_theme, light_theme) = themes();
+        let theme = if dark { dark_theme } else { light_theme };
+        Some(Self {
+            lines: HighlightLines::new(syntax, theme),
+            plain: theme.settings.foreground,
+        })
     }
-    Some(markup)
+
+    /// `text`, whole lines that follow those of the call before, as Pango
+    /// markup.
+    ///
+    /// The theme's plain foreground is left out, so that unhighlighted text
+    /// has the toolkit's own colour and stays readable whatever the
+    /// background.
+    pub fn markup(&mut self, text: &str) -> String {
+        let set = syntaxes();
+        let mut markup = String::with_capacity(text.len() * 3);
+        for line in LinesWithEndings::from(text) {
+            // A grammar that fails mid-file leaves the rest uncoloured.
+            let Ok(spans) = self.lines.highlight_line(line, set) else {
+                escape(line, &mut markup);
+                continue;
+            };
+            for (style, piece) in spans {
+                span(
+                    &mut markup,
+                    piece,
+                    style.foreground,
+                    self.plain,
+                    style.font_style,
+                );
+            }
+        }
+        markup
+    }
 }
 
 fn span(markup: &mut String, text: &str, color: Color, plain: Option<Color>, font: FontStyle) {
@@ -146,6 +163,11 @@ pub fn gutter(lines: usize) -> String {
 mod tests {
     use super::*;
 
+    fn markup(name: &str, text: &str, dark: bool) -> Option<String> {
+        let first_line = text.lines().next().unwrap_or_default();
+        Some(Highlighter::new(name, first_line, dark)?.markup(text))
+    }
+
     fn strip(markup: &str) -> String {
         let mut text = String::new();
         let mut in_tag = false;
@@ -171,6 +193,16 @@ mod tests {
         assert!(markup.contains("<span foreground=\"#"));
         assert_eq!(strip(&markup), code);
         assert!(markup.contains("&lt;a &amp; b&gt;"));
+    }
+
+    #[test]
+    fn a_file_coloured_in_parts_looks_the_same() {
+        // The cut is inside a block comment, which the second part has to
+        // know about.
+        let (head, tail) = ("fn a() {}\n/* one\n", "two */\nfn b() {}\n");
+        let whole = markup("main.rs", &format!("{head}{tail}"), true).expect("Rust is known");
+        let mut parts = Highlighter::new("main.rs", "fn a() {}", true).expect("Rust is known");
+        assert_eq!(parts.markup(head) + &parts.markup(tail), whole);
     }
 
     #[test]

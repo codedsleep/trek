@@ -108,6 +108,8 @@ end take 3–6 ms in list view. There, PCManFM goes on drawing until 215–260 m
 
 trek's "last" for single steps is about 76 ms. That is the preview column,
 which waits for the cursor to rest 70 ms before it shows the file under it.
+(Since 2026-12-16 only a held key waits. After a single step the preview
+follows the cursor's frame, so "last" is shorter than in these tables.)
 
 ## Moving between folders
 

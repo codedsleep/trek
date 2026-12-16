@@ -12,6 +12,7 @@ trek-fs.workspace = true
 gtk.workspace = true
 glib = { workspace = true, features = ["log"] }
 gio = { workspace = true, features = ["v2_80"] }
+async-channel.workspace = true
 glib-unix = "=0.22.8"
 log.workspace = true
 
