@@ -5,9 +5,13 @@
 //! Only local files are read; nothing is mounted, asked for or executed, and
 //! a file that is not a regular file is never opened at all.
 //!
-//! The cursor moves faster than a disk answers, so a preview is asked for
-//! only once the cursor has rested for a moment, and an answer for a file
-//! the cursor has left is dropped.
+//! A single step of the cursor is previewed as soon as the frame that shows
+//! the step is out. While a key is held the cursor moves faster than previews
+//! can be drawn, so one is asked for only once it has rested for a moment. An
+//! answer for a file the cursor has left is dropped.
+//!
+//! Colouring and laying out a long text takes several frames, so the lines
+//! that fit the column come first and the others follow.
 
 use crate::view::{
     FileItem, Style,
@@ -17,16 +21,29 @@ use crate::view::{
 use gtk::{gdk, gdk_pixbuf, gio, glib, pango, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    io::Read,
+    path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use trek_core::{format, highlight, sort::SortSpec};
+use trek_core::{
+    format,
+    highlight::{self, Highlighter},
+    sort::SortSpec,
+};
 use trek_fs::{folder::Options, meta::FileMeta};
 
-/// How long the cursor rests on a file before it is previewed.
+/// Steps of the cursor closer together than this are a held key; the cursor
+/// then has to rest this long on a file before it is previewed.
 const REST: Duration = Duration::from_millis(70);
+/// How long the last preview stays while a text file is read, before the
+/// file's card takes its place. A local disk answers well within this.
+const CARD_AFTER: Duration = Duration::from_millis(100);
 /// How much of a text file is read.
-const TEXT_BYTES: usize = 64 * 1024;
+const TEXT_BYTES: u64 = 64 * 1024;
+/// How many lines are coloured between two looks at whether they are still
+/// wanted.
+const TEXT_PART: usize = 32;
 const TEXT_LINES: usize = 400;
 const TEXT_COLUMNS: usize = 300;
 /// Images larger than this are not decoded for a preview.
@@ -96,17 +113,72 @@ struct Shown {
     markup: Option<String>,
 }
 
-/// The first lines of the file called `name`, highlighted for a dark or a
-/// light background, or `None` when it is not text. Runs on a worker thread.
-fn shown(name: &str, bytes: &[u8], dark: bool) -> Option<Shown> {
-    let mut text = text_of(bytes)?;
+/// The first bytes of a file.
+fn start_of(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(TEXT_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The first `lines` lines of `text` with their newlines, and the rest.
+fn split_lines(text: &str, lines: usize) -> (&str, &str) {
+    let end = text
+        .match_indices('\n')
+        .nth(lines.saturating_sub(1))
+        .map_or(text.len(), |(at, _)| at + 1);
+    text.split_at(end)
+}
+
+/// Passes what to show of the text in `bytes`, from a file called `name`, to
+/// `show`: its first `fit` lines, then, if there are more, all of it. Nothing
+/// when it is not text. Stops once `show` returns false or `wanted` does.
+/// Runs on a worker thread.
+fn show_text(
+    name: &str,
+    bytes: &[u8],
+    dark: bool,
+    fit: usize,
+    wanted: impl Fn() -> bool,
+    mut show: impl FnMut(Shown) -> bool,
+) {
+    let Some(mut text) = text_of(bytes) else {
+        return;
+    };
     // Every line ends in a newline; the last one would show as one more line.
     text.pop();
-    Some(Shown {
-        gutter: highlight::gutter(text.split('\n').count()),
-        markup: highlight::markup(name, &text, dark),
+    let gutter = highlight::gutter(text.split('\n').count());
+    let (head, mut rest) = split_lines(&text, fit.max(1));
+    let first_line = text.lines().next().unwrap_or_default();
+    let mut highlighter = Highlighter::new(name, first_line, dark);
+    let mut markup = highlighter.as_mut().map(|lines| lines.markup(head));
+    if !rest.is_empty() {
+        // The numbers keep the width they have in the whole gutter, so that
+        // the text does not move sideways when the rest arrives.
+        let first = Shown {
+            gutter: split_lines(&gutter, fit.max(1)).0.to_owned(),
+            text: head.to_owned(),
+            markup: markup.clone(),
+        };
+        if !show(first) {
+            return;
+        }
+    }
+    if let (Some(lines), Some(markup)) = (&mut highlighter, &mut markup) {
+        while !rest.is_empty() {
+            if !wanted() {
+                return;
+            }
+            let (part, after) = split_lines(rest, TEXT_PART);
+            markup.push_str(&lines.markup(part));
+            rest = after;
+        }
+    }
+    show(Shown {
+        gutter,
         text,
-    })
+        markup,
+    });
 }
 
 /// Whether `widget`'s text is light, that is, its background dark.
@@ -130,6 +202,24 @@ fn text_of(bytes: &[u8]) -> Option<String> {
     Some(shown)
 }
 
+/// Runs `run` once the next frame has been handed to the compositor.
+fn after_frame(clock: &gdk::FrameClock, run: impl FnOnce() + 'static) {
+    let handler = Rc::new(Cell::new(None));
+    let run = Cell::new(Some(run));
+    let own = handler.clone();
+    handler.set(Some(clock.connect_after_paint(move |clock| {
+        if let Some(run) = run.take() {
+            // GDK sends the frame off when it is back in the main loop.
+            glib::spawn_future_local(async move { run() });
+        }
+        if let Some(handler) = own.take() {
+            clock.disconnect(handler);
+        }
+    })));
+    // There may be nothing to draw, and then no frame would come.
+    clock.request_phase(gdk::FrameClockPhase::AFTER_PAINT);
+}
+
 struct Inner {
     stack: gtk::Stack,
     folder: MiniColumn,
@@ -144,6 +234,10 @@ struct Inner {
     shown: RefCell<Option<(String, i64, u64)>>,
     generation: Cell<u64>,
     rest: RefCell<Option<glib::SourceId>>,
+    /// When the cursor last moved to another file.
+    moved: Cell<Option<Instant>>,
+    /// The text being loaded.
+    loading: RefCell<Option<glib::JoinHandle<()>>>,
     si_unit: Cell<bool>,
 }
 
@@ -223,6 +317,8 @@ impl Preview {
             shown: RefCell::default(),
             generation: Cell::new(0),
             rest: RefCell::default(),
+            moved: Cell::new(None),
+            loading: RefCell::default(),
             si_unit: Cell::new(style.si_unit),
         }))
     }
@@ -250,87 +346,95 @@ impl Preview {
         format!("{page}:{of}")
     }
 
-    /// Shows nothing and forgets what was shown.
-    pub fn clear(&self) {
+    /// Drops whatever is being waited for or loaded; returns the generation
+    /// that starts here.
+    fn supersede(&self) -> u64 {
         let inner = &self.0;
         if let Some(timer) = inner.rest.take() {
             timer.remove();
         }
+        if let Some(loading) = inner.loading.take() {
+            loading.abort();
+        }
         inner.generation.set(inner.generation.get() + 1);
+        inner.generation.get()
+    }
+
+    /// Turns to a page other than the folder's, whose listing is let go.
+    fn turn_to(&self, page: &str) {
+        self.0.folder.clear();
+        self.0.stack.set_visible_child_name(page);
+    }
+
+    /// Shows nothing and forgets what was shown.
+    pub fn clear(&self) {
+        let inner = &self.0;
+        self.supersede();
         inner.shown.replace(None);
-        inner.folder.clear();
         inner.picture.set_paintable(gdk::Paintable::NONE);
         inner.text.set_text("");
         inner.gutter.set_text("");
-        inner.stack.set_visible_child_name(EMPTY);
+        self.turn_to(EMPTY);
     }
 
     /// Gives up the folder previewed if it is `uri`, for the files column,
     /// which is about to show that folder. The preview is then of nothing.
     pub fn yield_listing(&self, uri: &str) -> Option<Listing> {
         let listing = self.0.folder.yield_listing(uri)?;
-        self.0.generation.set(self.0.generation.get() + 1);
+        self.supersede();
         self.0.shown.replace(None);
         Some(listing)
     }
 
-    /// Previews `item` once the cursor has rested on it, or in the next
-    /// frame when it is a folder the tab still has the listing of.
+    /// Previews `item`: right after the frame that moves the cursor to it,
+    /// or, while a key is held, once the cursor has rested on it. A folder
+    /// the tab still has the listing of never waits.
     pub fn show(&self, item: Option<&FileItem>, options: Options) {
         let inner = &self.0;
         let Some(item) = item else {
             self.clear();
             return;
         };
-        let meta = item.meta().clone();
+        let meta = item.meta();
         let key = (meta.uri.clone(), meta.mtime, meta.size);
         if inner.shown.borrow().as_ref() == Some(&key) {
             return;
         }
         inner.shown.replace(Some(key));
-        inner.generation.set(inner.generation.get() + 1);
-        let generation = inner.generation.get();
-        let icon = item.icon();
-        if meta.file_type == gio::FileType::Directory && inner.folder.is_kept(&meta.uri, options) {
-            // Nothing to wait for: the folder just left, shown again. It
-            // still comes one frame after the files, so that building its
-            // rows does not hold back the frame that answers the key.
-            if let Some(timer) = inner.rest.take() {
-                timer.remove();
-            }
-            let weak = Rc::downgrade(&self.0);
-            let frames = Cell::new(0u8);
-            inner.stack.add_tick_callback(move |_, _| {
-                if frames.replace(1) == 0 {
-                    return glib::ControlFlow::Continue;
-                }
-                if let Some(this) = weak.upgrade().map(Self)
-                    && this.0.generation.get() == generation
-                {
-                    this.load(meta.clone(), icon.clone(), options, generation);
-                }
-                glib::ControlFlow::Break
-            });
-            return;
-        }
+        let generation = self.supersede();
+        let now = Instant::now();
+        let held = inner
+            .moved
+            .replace(Some(now))
+            .is_some_and(|last| now.duration_since(last) < REST);
+        let kept =
+            meta.file_type == gio::FileType::Directory && inner.folder.is_kept(&meta.uri, options);
         let item = item.clone();
         let weak = Rc::downgrade(&self.0);
-        let timer = glib::timeout_add_local_once(REST, move || {
+        let load = move || {
             let Some(this) = weak.upgrade().map(Self) else {
                 return;
             };
-            this.0.rest.replace(None);
             if this.0.generation.get() == generation {
                 // A file listed by name may not have been read yet, and
                 // what is previewed goes by its type.
                 item.settle_type();
                 let meta = item.meta().clone();
-                let icon = item.icon();
-                this.load(meta, icon, options, generation);
+                this.load(meta, item.icon(), options, generation);
             }
-        });
-        if let Some(old) = inner.rest.replace(Some(timer)) {
-            old.remove();
+        };
+        match inner.stack.frame_clock() {
+            Some(clock) if kept || !held => after_frame(&clock, load),
+            _ => {
+                let weak = Rc::downgrade(&self.0);
+                let timer = glib::timeout_add_local_once(REST, move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.rest.replace(None);
+                    }
+                    load();
+                });
+                inner.rest.replace(Some(timer));
+            }
         }
     }
 
@@ -346,12 +450,18 @@ impl Preview {
             inner.stack.set_visible_child_name(FOLDER);
             return;
         }
-        inner.folder.clear();
-        self.show_info(&meta, &icon);
-        let Some(path) = file
+        let path = file
             .path()
-            .filter(|_| local && meta.file_type == gio::FileType::Regular)
-        else {
+            .filter(|_| local && meta.file_type == gio::FileType::Regular);
+        if let Some(path) = &path
+            && is_text(&meta.content_type)
+            && meta.size > 0
+        {
+            self.load_text(path.clone(), meta, icon);
+            return;
+        }
+        self.show_info(&meta, &icon);
+        let Some(path) = path else {
             return;
         };
         if meta.content_type.starts_with("image/") && meta.size <= IMAGE_BYTES {
@@ -378,37 +488,70 @@ impl Preview {
                     inner.stack.set_visible_child_name(IMAGE);
                 }
             });
-        } else if is_text(&meta.content_type) && meta.size > 0 {
-            let name = meta.name.to_string_lossy().into_owned();
-            let dark = on_dark(&inner.text);
-            let weak = Rc::downgrade(&self.0);
-            glib::spawn_future_local(async move {
-                let bytes = async {
-                    let stream = file.read_future(glib::Priority::DEFAULT).await.ok()?;
-                    stream
-                        .read_bytes_future(TEXT_BYTES, glib::Priority::DEFAULT)
-                        .await
-                        .ok()
-                }
-                .await;
-                let Some(bytes) = bytes else { return };
-                let shown = gio::spawn_blocking(move || shown(&name, &bytes, dark)).await;
-                let Some(inner) = weak.upgrade() else { return };
-                if inner.generation.get() != generation {
-                    return;
-                }
-                if let Ok(Some(shown)) = shown {
-                    match &shown.markup {
-                        Some(markup) => inner.text.set_markup(markup),
-                        None => inner.text.set_text(&shown.text),
-                    }
-                    inner.gutter.set_text(&shown.gutter);
-                    inner.text_scroller.vadjustment().set_value(0.0);
-                    inner.text_scroller.hadjustment().set_value(0.0);
-                    inner.stack.set_visible_child_name(TEXT);
-                }
-            });
         }
+    }
+
+    /// Shows the text file at `path`. What was on show stays until its first
+    /// lines are ready, so that the card does not flash up between two files.
+    fn load_text(&self, path: PathBuf, meta: FileMeta, icon: gio::Icon) {
+        let inner = &self.0;
+        let dark = on_dark(&inner.text);
+        let (_, line) = inner.text.create_pango_layout(Some("0")).pixel_size();
+        // One line may be cut off at the bottom; one more is for the padding.
+        let fit = (inner.stack.height() / line.max(1)) as usize + 2;
+        let (sender, receiver) = async_channel::bounded(2);
+        drop(gio::spawn_blocking(move || {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(bytes) = start_of(&path) {
+                // The channel closes when another file is previewed.
+                let wanted = || !sender.is_closed();
+                show_text(&name, &bytes, dark, fit, wanted, |shown| {
+                    sender.send_blocking(shown).is_ok()
+                });
+            }
+        }));
+        let weak = Rc::downgrade(&self.0);
+        let card = move || {
+            if let Some(this) = weak.upgrade().map(Self) {
+                this.show_info(&meta, &icon);
+            }
+        };
+        let weak = Rc::downgrade(&self.0);
+        let loading = glib::spawn_future_local(async move {
+            let first = match glib::future_with_timeout(CARD_AFTER, receiver.recv()).await {
+                Ok(first) => first,
+                Err(_) => {
+                    card();
+                    receiver.recv().await
+                }
+            };
+            let Ok(first) = first else {
+                card();
+                return;
+            };
+            let Some(this) = weak.upgrade().map(Self) else {
+                return;
+            };
+            this.set_text(&first);
+            this.0.text_scroller.vadjustment().set_value(0.0);
+            this.0.text_scroller.hadjustment().set_value(0.0);
+            this.turn_to(TEXT);
+            drop(this);
+            if let Ok(whole) = receiver.recv().await
+                && let Some(this) = weak.upgrade().map(Self)
+            {
+                this.set_text(&whole);
+            }
+        });
+        inner.loading.replace(Some(loading));
+    }
+
+    fn set_text(&self, shown: &Shown) {
+        match &shown.markup {
+            Some(markup) => self.0.text.set_markup(markup),
+            None => self.0.text.set_text(&shown.text),
+        }
+        self.0.gutter.set_text(&shown.gutter);
     }
 
     /// The card every file gets, and the only preview of one that is not
@@ -438,7 +581,7 @@ impl Preview {
         }
         lines.retain(|line| !line.is_empty());
         inner.info_lines.set_text(&lines.join("\n"));
-        inner.stack.set_visible_child_name(INFO);
+        self.turn_to(INFO);
     }
 
     /// `J` and `K`: scrolls what is shown by `lines` lines.
@@ -455,6 +598,22 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parts(name: &str, bytes: &[u8], fit: usize) -> Vec<Shown> {
+        let mut parts = Vec::new();
+        show_text(
+            name,
+            bytes,
+            true,
+            fit,
+            || true,
+            |shown| {
+                parts.push(shown);
+                true
+            },
+        );
+        parts
+    }
 
     #[test]
     fn text_is_cut_to_what_a_column_can_show() {
@@ -476,12 +635,46 @@ mod tests {
 
     #[test]
     fn every_line_shown_has_a_number() {
-        let plain = shown("notes.txt", b"one\n\nthree\n", true).expect("text");
-        assert_eq!(plain.text, "one\n\nthree");
-        assert_eq!(plain.gutter, "1\n2\n3");
-        assert!(plain.markup.is_none());
-        let code = shown("main.rs", b"fn main() {}", false).expect("text");
-        assert_eq!(code.gutter, "1");
-        assert!(code.markup.is_some());
+        let plain = parts("notes.txt", b"one\n\nthree\n", 10);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].text, "one\n\nthree");
+        assert_eq!(plain[0].gutter, "1\n2\n3");
+        assert!(plain[0].markup.is_none());
+        let code = parts("main.rs", b"fn main() {}", 10);
+        assert_eq!(code[0].gutter, "1");
+        assert!(code[0].markup.is_some());
+        assert!(parts("main.rs", b"\x7fELF\0", 10).is_empty());
+    }
+
+    #[test]
+    fn a_long_text_comes_in_two_parts() {
+        let code = "let x = 1;\n".repeat(100);
+        let parts = parts("main.rs", code.as_bytes(), 20);
+        let [first, whole] = &parts[..] else {
+            panic!("{} parts", parts.len());
+        };
+        assert_eq!(first.text.lines().count(), 20);
+        assert_eq!(first.gutter.lines().count(), 20);
+        assert_eq!(first.gutter.lines().next(), Some("  1"));
+        assert_eq!(whole.text.lines().count(), 100);
+        assert_eq!(whole.gutter.lines().count(), 100);
+        let (first, whole) = (first.markup.as_ref(), whole.markup.as_ref());
+        assert!(
+            whole
+                .expect("coloured")
+                .starts_with(first.expect("coloured"))
+        );
+    }
+
+    #[test]
+    fn a_text_no_longer_wanted_is_not_finished() {
+        let code = "let x = 1;\n".repeat(100);
+        let mut shown = 0;
+        let count = |_| {
+            shown += 1;
+            true
+        };
+        show_text("main.rs", code.as_bytes(), true, 20, || false, count);
+        assert_eq!(shown, 1);
     }
 }
