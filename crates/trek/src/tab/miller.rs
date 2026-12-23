@@ -103,7 +103,7 @@ impl TabPage {
         self.0.preview.folder().refresh_yank();
     }
 
-    /// `J` and `K`: scrolls the preview by `by` lines.
+    /// `J` and `K`: scrolls the preview by `by` lines or turns a PDF page.
     pub fn seek_preview(&self, by: i32) {
         self.0.preview.seek(by);
     }

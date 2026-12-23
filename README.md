@@ -7,7 +7,7 @@
 ## Features
 
 - **Vim motions.** 117 bindings — `h` `j` `k` `l`, `gg` `G`, `Ctrl+U` `Ctrl+D`, `v` for visual mode, `y` `x` `p` to yank, cut and paste, `/` `n` `N` to find, and `g`, `m`, `c` and `,` to start a sequence — each with a description; `~` or `F1` lists them, and a started sequence lists its continuations at the bottom of the window.
-- **Three columns.** Parent folder, files and a preview that lists a folder, shows the start of a text file, draws an image, and gives anything else a card with its type, size, date and permissions.
+- **Three columns.** Parent folder, files and a preview that lists a folder, shows the start of a text file, displays an image or a PDF page, and gives anything else a card with its type, size, date and permissions.
 - **Code in the preview.** Text files are shown with line numbers and syntax highlighting, as bat shows them — bat's own grammars (Rust, TypeScript, TOML, Dockerfile, shell scripts by their `#!` line, and the rest) in the Nord theme, or a light theme on a light background.
 - **Fuzzy finder.** `z` lists everything below the folder and matches as you type with fzf's query syntax, on all cores, honouring `.gitignore`. No fzf needed.
 - **Fast folders.** A folder is listed on a thread of its own, read once, and handed between columns as you move; a tab keeps the last dozen folders it showed, still watched for changes. [Measured against PCManFM](docs/benchmarks.md).
@@ -35,6 +35,8 @@ Downloads the latest release, verifies its checksum and installs the binary, a l
 Prebuilt archives and `SHA256SUMS` are on the [releases page](https://github.com/codedsleep/trek/releases).
 
 At run time it wants `gvfs` with the backends you use (`gvfs-smb`, `gvfs-mtp`, `gvfs-fuse` and so on), `udisks2`, `shared-mime-info` and an icon theme.
+
+For PDF previews, install Poppler’s `pdftoppm` (`poppler-utils` on Fedora, Debian and Ubuntu, `poppler` on Arch). Without it, PDFs show the usual file information card.
 
 ### From source
 
@@ -113,6 +115,7 @@ PCManFM's `Ctrl+C`, `Ctrl+X` and `Ctrl+V` are gone: `Ctrl+C` closes the tab, and
 ## The window
 
 - **Three columns**, one part parent folder, four parts files, three parts preview. Only local files are previewed. `F7` and `F8` hide a column; in dual-pane mode both are hidden.
+- **PDF preview.** The first page of a local PDF up to 64 MiB fits in the preview column. Press `J` for the next page and `K` for the previous one. If the file needs a password or cannot be rendered, the file information card stays in place.
 - **A folder is read once.** Entering a folder moves the listing the preview was showing into the files column, and the one the files column was showing into the parent column; `h` moves them back. A tab also keeps the last dozen folders it has shown, each still watched for changes, so going back to one reads nothing. `F5` (Reload Folder) reads the folder from disk whatever is kept. A folder is listed by its names, on a thread of its own; files whose name does not say what they are (a script without an extension) are read just afterwards and their icons follow.
 - **The line view**, one file per row with the linemode at the right, is the default. The icon, compact, thumbnail and detailed-list views are still there (`Ctrl+2`…`Ctrl+5`); they draw the cursor as a frame.
 - **The status line** shows the mode (`NOR`, `SEL`, `UNS`), the file under the cursor, the keys of a started sequence, the filter, how many files are selected and yanked, and the cursor's position.

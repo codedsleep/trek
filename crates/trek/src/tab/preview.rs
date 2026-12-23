@@ -1,9 +1,9 @@
 //! The preview column: what is under the cursor, shown without opening it.
 //!
 //! A folder is listed, a text file shows its first lines, numbered and
-//! coloured as bat would colour them, an image is drawn, anything else gets a card with what the listing already knows about it.
-//! Only local files are read; nothing is mounted, asked for or executed, and
-//! a file that is not a regular file is never opened at all.
+//! coloured as bat would colour them, and images and PDF pages are drawn.
+//! Anything else gets a card with what the listing already knows about it.
+//! Only local regular files are read. No file is launched or mounted.
 //!
 //! A single step of the cursor is previewed as soon as the frame that shows
 //! the step is out. While a key is held the cursor moves faster than previews
@@ -12,6 +12,8 @@
 //!
 //! Colouring and laying out a long text takes several frames, so the lines
 //! that fit the column come first and the others follow.
+
+mod pdf;
 
 use crate::view::{
     FileItem, Style,
@@ -46,8 +48,8 @@ const TEXT_BYTES: u64 = 64 * 1024;
 const TEXT_PART: usize = 32;
 const TEXT_LINES: usize = 400;
 const TEXT_COLUMNS: usize = 300;
-/// Images larger than this are not decoded for a preview.
-const IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Images and PDFs larger than this get a card instead.
+const PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 /// The longest side an image is decoded to.
 const IMAGE_PIXELS: i32 = 1280;
 
@@ -227,6 +229,9 @@ struct Inner {
     text: gtk::Label,
     text_scroller: gtk::ScrolledWindow,
     picture: gtk::Picture,
+    page_label: gtk::Label,
+    /// The PDF and page currently on display, if any.
+    pdf: RefCell<Option<(PathBuf, i32)>>,
     info_icon: gtk::Image,
     info_name: gtk::Label,
     info_lines: gtk::Label,
@@ -236,9 +241,17 @@ struct Inner {
     rest: RefCell<Option<glib::SourceId>>,
     /// When the cursor last moved to another file.
     moved: Cell<Option<Instant>>,
-    /// The text being loaded.
+    /// The text or PDF page being loaded.
     loading: RefCell<Option<glib::JoinHandle<()>>>,
     si_unit: Cell<bool>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(loading) = self.loading.take() {
+            loading.abort();
+        }
+    }
 }
 
 /// The preview column. Clones share the same column.
@@ -270,6 +283,15 @@ impl Preview {
         let picture = gtk::Picture::new();
         picture.set_can_shrink(true);
         picture.set_content_fit(gtk::ContentFit::ScaleDown);
+        picture.set_vexpand(true);
+        let page_label = gtk::Label::new(None);
+        page_label.add_css_class("dim-label");
+        page_label.set_margin_top(8);
+        page_label.set_margin_bottom(8);
+        page_label.set_visible(false);
+        let image = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        image.append(&picture);
+        image.append(&page_label);
         let info_icon = gtk::Image::new();
         info_icon.set_pixel_size(96);
         let info_name = gtk::Label::new(None);
@@ -302,7 +324,7 @@ impl Preview {
         stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some(EMPTY));
         stack.add_named(folder.widget(), Some(FOLDER));
         stack.add_named(&text_scroller, Some(TEXT));
-        stack.add_named(&picture, Some(IMAGE));
+        stack.add_named(&image, Some(IMAGE));
         stack.add_named(&info_scroller, Some(INFO));
         Self(Rc::new(Inner {
             stack,
@@ -311,6 +333,8 @@ impl Preview {
             text,
             text_scroller,
             picture,
+            page_label,
+            pdf: RefCell::default(),
             info_icon,
             info_name,
             info_lines,
@@ -343,6 +367,9 @@ impl Preview {
             .as_ref()
             .map(|(uri, _, _)| uri.rsplit('/').next().unwrap_or_default().to_owned())
             .unwrap_or_default();
+        if let Some((_, number)) = self.0.pdf.borrow().as_ref() {
+            return format!("pdf:{of} page={number}");
+        }
         format!("{page}:{of}")
     }
 
@@ -356,6 +383,7 @@ impl Preview {
         if let Some(loading) = inner.loading.take() {
             loading.abort();
         }
+        inner.pdf.take();
         inner.generation.set(inner.generation.get() + 1);
         inner.generation.get()
     }
@@ -464,7 +492,12 @@ impl Preview {
         let Some(path) = path else {
             return;
         };
-        if meta.content_type.starts_with("image/") && meta.size <= IMAGE_BYTES {
+        if meta.size == 0 || meta.size > PREVIEW_BYTES {
+            return;
+        }
+        if gio::content_type_is_a(&meta.content_type, "application/pdf") {
+            self.load_pdf(path, 1);
+        } else if meta.content_type.starts_with("image/") {
             let weak = Rc::downgrade(&self.0);
             glib::spawn_future_local(async move {
                 let pixels = gio::spawn_blocking(move || decode(&path)).await;
@@ -484,11 +517,31 @@ impl Preview {
                         &pixels.bytes,
                         pixels.stride,
                     );
+                    inner.page_label.set_visible(false);
                     inner.picture.set_paintable(Some(&texture));
                     inner.stack.set_visible_child_name(IMAGE);
                 }
             });
         }
+    }
+
+    /// Leave the card or the previous page in place if rendering fails,
+    /// including when stepping past the last page.
+    fn load_pdf(&self, path: PathBuf, page: i32) {
+        let weak = Rc::downgrade(&self.0);
+        let loading = glib::spawn_future_local(async move {
+            let texture = pdf::render(&path, page).await;
+            let Some(inner) = weak.upgrade() else { return };
+            inner.loading.take();
+            if let Some(texture) = texture {
+                inner.pdf.replace(Some((path, page)));
+                inner.page_label.set_text(&format!("Page {page}"));
+                inner.page_label.set_visible(true);
+                inner.picture.set_paintable(Some(&texture));
+                inner.stack.set_visible_child_name(IMAGE);
+            }
+        });
+        self.0.loading.replace(Some(loading));
     }
 
     /// Shows the text file at `path`. What was on show stays until its first
@@ -584,12 +637,20 @@ impl Preview {
         self.turn_to(INFO);
     }
 
-    /// `J` and `K`: scrolls what is shown by `lines` lines.
+    /// `J` and `K` scroll by `lines` lines or turn one PDF page.
     pub fn seek(&self, lines: i32) {
         let inner = &self.0;
         match inner.stack.visible_child_name().as_deref() {
             Some(FOLDER) => inner.folder.scroll_by(lines),
             Some(TEXT) => mini::scroll_lines(&inner.text_scroller, lines),
+            Some(IMAGE) if inner.loading.borrow().is_none() => {
+                if let Some((path, page)) = inner.pdf.borrow().as_ref()
+                    && let Some(next) = page.checked_add(lines.signum())
+                    && next > 0
+                {
+                    self.load_pdf(path.clone(), next);
+                }
+            }
             _ => {}
         }
     }
