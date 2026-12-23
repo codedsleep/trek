@@ -417,8 +417,16 @@ const BINDINGS: &[(&str, Action, &str)] = &[
         "Enter visual mode (unset mode)",
     ),
     // Seeking
-    ("K", A::Seek(-5), "Seek up 5 units in the preview"),
-    ("J", A::Seek(5), "Seek down 5 units in the preview"),
+    (
+        "K",
+        A::Seek(-5),
+        "Scroll the preview up 5 lines or show the previous PDF page",
+    ),
+    (
+        "J",
+        A::Seek(5),
+        "Scroll the preview down 5 lines or show the next PDF page",
+    ),
     // Spotting
     ("<Tab>", A::Spot, "Spot hovered file"),
     // Operation
